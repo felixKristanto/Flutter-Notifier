@@ -151,16 +151,16 @@ app.post(
         throw error;
       }
 
-    } catch (error) {
-      console.error("Notification error:", error);
+    } catch (error: any) {
+  console.error("Notification error:", error);
 
-      return res.status(500).json({
-        success: false,
-        message: "Failed to send notification",
-      });
-    }
-  }
-);
+  return res.status(500).json({
+    success: false,
+    message: "Failed to send notification",
+    error: error.message,
+    code: error.code ?? null,
+  });
+}
 
 const PORT = process.env.PORT || 3000;
 
