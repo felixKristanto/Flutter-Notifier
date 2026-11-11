@@ -52,8 +52,8 @@ app.post(
 
       // 4. Pastikan pembuat undangan adalah pengguna terautentikasi.
       // Sesuaikan createdByUid dengan nama field di Firestore kamu.
-      if (invitation.createdByUid !== decodedToken.uid) {
-        return res.status(403).json({
+        if (invitation.invitedBy !== decodedToken.uid) {
+            return res.status(403).json({
           success: false,
           message: "Forbidden",
         });
