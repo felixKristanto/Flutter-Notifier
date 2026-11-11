@@ -1,12 +1,16 @@
+
 import express from "express";
 import "dotenv/config";
 import { db, messaging, auth } from "./firebase";
+import * as admin from "firebase-admin";
 
 const app = express();
 
 app.use(express.json());
 
 app.post("/send-invitation-notification", async (req, res) => {
+  let invitationRef: FirebaseFirestore.DocumentReference | null = null;
+
   try {
     // 1. Verifikasi Firebase Authentication
     const authorization = req.headers.authorization;
@@ -32,7 +36,7 @@ app.post("/send-invitation-notification", async (req, res) => {
     }
 
     // 3. Ambil data invitation dari Firestore
-    const invitationRef = db.collection("invitations").doc(invitationId);
+    invitationRef = db.collection("invitations").doc(invitationId);
 
     const invitationDoc = await invitationRef.get();
 
@@ -55,7 +59,7 @@ app.post("/send-invitation-notification", async (req, res) => {
 
     // 5. Cegah notifikasi ganda
     const claimed = await db.runTransaction(async (transaction) => {
-      const current = await transaction.get(invitationRef);
+      const current = await transaction.get(invitationRef!);
 
       if (!current.exists) return false;
 
@@ -66,7 +70,7 @@ app.post("/send-invitation-notification", async (req, res) => {
         return false;
       }
 
-      transaction.update(invitationRef, {
+      transaction.update(invitationRef!, {
         notificationStatus: "processing",
       });
 
@@ -80,40 +84,40 @@ app.post("/send-invitation-notification", async (req, res) => {
       });
     }
 
+    // 6. Cari pengguna berdasarkan email
+    const users = await db
+      .collection("users")
+      .where("email", "==", invitation.inviteeEmail)
+      .limit(1)
+      .get();
+
+    if (users.empty) {
+      await invitationRef.update({
+        notificationStatus: "no_user",
+      });
+
+      return res.status(404).json({
+        success: false,
+        message: "Invitee not found",
+      });
+    }
+
+    const user = users.docs[0];
+    const token = user.data().fcmToken;
+
+    if (!token) {
+      await invitationRef.update({
+        notificationStatus: "no_token",
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "User has no FCM token",
+      });
+    }
+
+    // 7. Kirim push notification
     try {
-      // 6. Cari pengguna berdasarkan email
-      const users = await db
-        .collection("users")
-        .where("email", "==", invitation.inviteeEmail)
-        .limit(1)
-        .get();
-
-      if (users.empty) {
-        await invitationRef.update({
-          notificationStatus: "no_user",
-        });
-
-        return res.status(404).json({
-          success: false,
-          message: "Invitee not found",
-        });
-      }
-
-      const user = users.docs[0];
-      const token = user.data().fcmToken;
-
-      if (!token) {
-        await invitationRef.update({
-          notificationStatus: "no_token",
-        });
-
-        return res.status(200).json({
-          success: true,
-          message: "User has no FCM token",
-        });
-      }
-
-      // 7. Kirim push notification
       await messaging.send({
         token,
         notification: {
@@ -125,27 +129,54 @@ app.post("/send-invitation-notification", async (req, res) => {
           walletId: String(invitation.walletId),
         },
       });
+    } catch (error: any) {
+      // Hapus token jika sudah tidak valid
+      if (
+        error.code === "messaging/registration-token-not-registered" ||
+        error.code === "messaging/invalid-registration-token"
+      ) {
+        await user.ref.update({
+          fcmToken: admin.firestore.FieldValue.delete(),
+        });
 
-      // 8. Tandai berhasil
-      await invitationRef.update({
-        notificationSent: true,
-        notificationStatus: "sent",
-        notificationSentAt: new Date(),
-      });
+        await invitationRef.update({
+          notificationStatus: "no_token",
+        });
 
-      return res.status(200).json({
-        success: true,
-        message: "Notification sent successfully",
-      });
-    } catch (error) {
-      await invitationRef.update({
-        notificationStatus: "failed",
-      });
+        return res.status(200).json({
+          success: false,
+          message: "FCM token invalid. User must refresh token.",
+          code: error.code,
+        });
+      }
 
       throw error;
     }
+
+    // 8. Tandai berhasil
+    await invitationRef.update({
+      notificationSent: true,
+      notificationStatus: "sent",
+      notificationSentAt: new Date(),
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Notification sent successfully",
+    });
+
   } catch (error: any) {
     console.error("Notification error:", error);
+
+    if (invitationRef) {
+      try {
+        await invitationRef.update({
+          notificationStatus: "failed",
+        });
+      } catch (updateError) {
+        console.error("Failed to update invitation status:", updateError);
+      }
+    }
 
     return res.status(500).json({
       success: false,
