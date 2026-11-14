@@ -12,7 +12,6 @@ app.post("/send-invitation-notification", async (req, res) => {
   let invitationRef: FirebaseFirestore.DocumentReference | null = null;
 
   try {
-    // 1. Verifikasi Firebase Authentication
     const authorization = req.headers.authorization;
 
     if (!authorization?.startsWith("Bearer ")) {
@@ -25,7 +24,6 @@ app.post("/send-invitation-notification", async (req, res) => {
     const idToken = authorization.split("Bearer ")[1];
     const decodedToken = await auth.verifyIdToken(idToken);
 
-    // 2. Ambil invitation ID
     const { invitationId } = req.body;
 
     if (!invitationId) {
@@ -35,7 +33,6 @@ app.post("/send-invitation-notification", async (req, res) => {
       });
     }
 
-    // 3. Ambil data invitation dari Firestore
     invitationRef = db.collection("invitations").doc(invitationId);
 
     const invitationDoc = await invitationRef.get();
@@ -49,7 +46,6 @@ app.post("/send-invitation-notification", async (req, res) => {
 
     const invitation = invitationDoc.data()!;
 
-    // 4. Pastikan pembuat undangan adalah pengguna terautentikasi
     if (invitation.invitedBy !== decodedToken.uid) {
       return res.status(403).json({
         success: false,
@@ -57,7 +53,6 @@ app.post("/send-invitation-notification", async (req, res) => {
       });
     }
 
-    // 5. Cegah notifikasi ganda
     const claimed = await db.runTransaction(async (transaction) => {
       const current = await transaction.get(invitationRef!);
 
@@ -84,7 +79,6 @@ app.post("/send-invitation-notification", async (req, res) => {
       });
     }
 
-    // 6. Cari pengguna berdasarkan email
     const users = await db
       .collection("users")
       .where("email", "==", invitation.inviteeEmail)
@@ -116,7 +110,6 @@ app.post("/send-invitation-notification", async (req, res) => {
       });
     }
 
-    // 7. Kirim push notification
     try {
       await messaging.send({
         token,
@@ -127,10 +120,11 @@ app.post("/send-invitation-notification", async (req, res) => {
         data: {
           type: "invitation",
           walletId: String(invitation.walletId),
+          screen: "invitation-detail",
+          invitationId: invitationRef.id, 
         },
       });
     } catch (error: any) {
-      // Hapus token jika sudah tidak valid
       if (
         error.code === "messaging/registration-token-not-registered" ||
         error.code === "messaging/invalid-registration-token"
@@ -153,7 +147,6 @@ app.post("/send-invitation-notification", async (req, res) => {
       throw error;
     }
 
-    // 8. Tandai berhasil
     await invitationRef.update({
       notificationSent: true,
       notificationStatus: "sent",
