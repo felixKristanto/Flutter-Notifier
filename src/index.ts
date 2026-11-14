@@ -72,12 +72,12 @@ app.post("/send-invitation-notification", async (req, res) => {
       return true;
     });
 
-    if (!claimed) {
-      return res.status(200).json({
-        success: true,
-        message: "Notification already processed or processing",
-      });
-    }
+    // if (!claimed) {
+    //   return res.status(200).json({
+    //     success: true,
+    //     message: "Notification already processed or processing",
+    //   });
+    // }
 
     const users = await db
       .collection("users")
@@ -149,7 +149,7 @@ app.post("/send-invitation-notification", async (req, res) => {
 
     await invitationRef.update({
       notificationSent: true,
-      notificationStatus: "sent",
+      notificationStatus: "a",
       notificationSentAt: new Date(),
     });
 
