@@ -1,4 +1,3 @@
-
 import express from "express";
 import "dotenv/config";
 import { db, messaging, auth } from "./firebase";
@@ -121,7 +120,7 @@ app.post("/send-invitation-notification", async (req, res) => {
           type: "invitation",
           walletId: String(invitation.walletId),
           screen: "invitation-detail",
-          invitationId: invitationRef.id, 
+          invitationId: invitationRef.id,
         },
       });
     } catch (error: any) {
@@ -157,7 +156,6 @@ app.post("/send-invitation-notification", async (req, res) => {
       success: true,
       message: "Notification sent successfully",
     });
-
   } catch (error: any) {
     console.error("Notification error:", error);
 
@@ -174,6 +172,163 @@ app.post("/send-invitation-notification", async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to send notification",
+      error: error.message,
+      code: error.code ?? null,
+    });
+  }
+});
+
+app.post("/send-history-notification", async (req, res) => {
+  try {
+    // 1. Validasi autentikasi
+    const authorization = req.headers.authorization;
+
+    if (!authorization?.startsWith("Bearer ")) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized",
+      });
+    }
+
+    const idToken = authorization.split("Bearer ")[1];
+    const decodedToken = await auth.verifyIdToken(idToken);
+
+    // 2. Ambil request
+    const { transactionId, walletId } = req.body;
+
+    if (!transactionId || !walletId) {
+      return res.status(400).json({
+        success: false,
+        message: "transactionId and walletId are required",
+      });
+    }
+
+    // 3. Ambil transaksi
+    const transactionDoc = await db
+      .collection("transactions")
+      .doc(transactionId)
+      .get();
+
+    if (!transactionDoc.exists) {
+      return res.status(404).json({
+        success: false,
+        message: "Transaction not found",
+      });
+    }
+
+    const transaction = transactionDoc.data()!;
+
+    // 4. Validasi pembuat transaksi
+    if (transaction.createdBy !== decodedToken.uid) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden",
+      });
+    }
+
+    // Pastikan transaksi benar-benar milik wallet tersebut
+    if (String(transaction.walletId) !== String(walletId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Wallet ID does not match transaction",
+      });
+    }
+
+    // 5. Ambil wallet
+    const walletDoc = await db.collection("wallets").doc(walletId).get();
+
+    if (!walletDoc.exists) {
+      return res.status(404).json({
+        success: false,
+        message: "Wallet not found",
+      });
+    }
+
+    const wallet = walletDoc.data()!;
+
+    // 6. Ambil memberIds
+    const memberIds: string[] = wallet.memberIds ?? [];
+
+    // 7. Hilangkan pembuat transaksi
+    const recipientIds = [
+      ...new Set(memberIds.filter((uid) => uid !== decodedToken.uid)),
+    ];
+
+    if (recipientIds.length === 0) {
+      return res.status(200).json({
+        success: true,
+        message: "No other wallet members",
+      });
+    }
+
+    // 8. Ambil user berdasarkan UID
+    const userRefs = recipientIds.map((uid) => db.collection("users").doc(uid));
+
+    const userDocs = await db.getAll(...userRefs);
+
+    const tokens = userDocs
+      .filter((doc) => doc.exists)
+      .map((doc) => ({
+        uid: doc.id,
+        token: doc.data()?.fcmToken,
+      }))
+      .filter((user) => Boolean(user.token));
+
+    if (tokens.length === 0) {
+      return res.status(200).json({
+        success: true,
+        message: "No valid FCM tokens found",
+      });
+    }
+
+    // 9. Kirim notifikasi ke semua anggota
+    const response = await messaging.sendEach(
+      tokens.map((user) => ({
+        token: user.token!,
+        notification: {
+          title: "Transaksi Baru",
+          body: `Ada transaksi baru di dompet ${wallet.name}`,
+        },
+        data: {
+          type: "history",
+          walletId: String(walletId),
+          transactionId: String(transactionId),
+          screen: "history-transaksi",
+        },
+      })),
+    );
+
+    // 10. Hapus token yang sudah tidak valid
+    const invalidTokenCodes = [
+      "messaging/registration-token-not-registered",
+      "messaging/invalid-registration-token",
+    ];
+
+    const cleanup = response.responses.map(async (result, index) => {
+      if (
+        !result.success &&
+        invalidTokenCodes.includes(result.error?.code ?? "")
+      ) {
+        await db.collection("users").doc(tokens[index].uid).update({
+          fcmToken: admin.firestore.FieldValue.delete(),
+        });
+      }
+    });
+
+    await Promise.all(cleanup);
+
+    return res.status(200).json({
+      success: true,
+      message: "History notifications processed",
+      successCount: response.successCount,
+      failureCount: response.failureCount,
+    });
+  } catch (error: any) {
+    console.error("History notification error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to send history notification",
       error: error.message,
       code: error.code ?? null,
     });
