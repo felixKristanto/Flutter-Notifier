@@ -205,7 +205,7 @@ app.post("/send-history-notification", async (req, res) => {
 
     // 3. Ambil transaksi
     const transactionDoc = await db
-      .collection("transactions")
+      .collection("TRANSAKSI")
       .doc(transactionId)
       .get();
 
