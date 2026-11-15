@@ -253,6 +253,9 @@ app.post("/send-history-notification", async (req, res) => {
     // const recipientIds = [
     //   ...new Set(memberIds.filter((uid) => uid !== decodedToken.uid)),
     // ];
+    const recipientIds = [
+      ...new Set(memberIds.filter((uid) => uid !== null)),
+    ];
 
     if (recipientIds.length === 0) {
       return res.status(200).json({
