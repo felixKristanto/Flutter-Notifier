@@ -219,15 +219,15 @@ app.post("/send-history-notification", async (req, res) => {
     const transaction = transactionDoc.data()!;
 
     // 4. Validasi pembuat transaksi
-    if (transaction.createdBy !== decodedToken.uid) {
-      return res.status(403).json({
-        success: false,
-        message: "Forbidden",
-      });
-    }
+    // if (transaction.createdBy !== decodedToken.uid) {
+    //   return res.status(403).json({
+    //     success: false,
+    //     message: "Forbidden",
+    //   });
+    // }
 
     // Pastikan transaksi benar-benar milik wallet tersebut
-    if (String(transaction.walletId) !== String(walletId)) {
+    if (String(transaction.WALLET_ID) !== String(walletId)) {
       return res.status(400).json({
         success: false,
         message: "Wallet ID does not match transaction",
