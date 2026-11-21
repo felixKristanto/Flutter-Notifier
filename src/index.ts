@@ -338,7 +338,6 @@ app.post("/send-history-notification", async (req, res) => {
   }
 });
 
-
 // Maksimal reminder yang diproses bersamaan.
 const REMINDER_CONCURRENCY = 5;
 
@@ -605,7 +604,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
 
     // 3. Ambil reminder aktif.
     const snapshot = await db
-      .collection("reminders")
+      .collectionGroup("reminders")
       .where("active", "==", true)
       .get();
 
