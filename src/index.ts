@@ -1,7 +1,13 @@
-import express from "express";
+import express, { type Request, type Response } from "express";
 import "dotenv/config";
 import { db, messaging, auth } from "./firebase";
 import * as admin from "firebase-admin";
+
+const app = express();
+
+app.use(express.json());
+
+const FieldValue = admin.firestore.FieldValue;
 
 const app = express();
 
@@ -336,12 +342,6 @@ app.post("/send-history-notification", async (req, res) => {
   }
 });
 
-import admin from "firebase-admin";
-import type { Request, Response } from "express";
-
-const db = admin.firestore();
-const messaging = admin.messaging();
-const FieldValue = admin.firestore.FieldValue;
 
 // Maksimal reminder yang diproses bersamaan.
 const REMINDER_CONCURRENCY = 5;
@@ -560,6 +560,34 @@ async function sendReminderNotifications(
   return {
     successCount,
     failureCount,
+  };
+}
+
+function getWibDateInfo() {
+  const now = new Date();
+
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Jakarta",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(now);
+
+  const getPart = (type: string) =>
+    parts.find((part) => part.type === type)?.value ?? "";
+
+  const year = Number(getPart("year"));
+  const month = Number(getPart("month"));
+  const day = Number(getPart("day"));
+
+  const lastDayOfMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+
+  const monthKey = `${year}-${String(month).padStart(2, "0")}`;
+
+  return {
+    day,
+    lastDayOfMonth,
+    monthKey,
   };
 }
 
