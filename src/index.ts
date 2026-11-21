@@ -9,10 +9,6 @@ app.use(express.json());
 
 const FieldValue = admin.firestore.FieldValue;
 
-const app = express();
-
-app.use(express.json());
-
 app.post("/send-invitation-notification", async (req, res) => {
   let invitationRef: FirebaseFirestore.DocumentReference | null = null;
 
