@@ -253,9 +253,7 @@ app.post("/send-history-notification", async (req, res) => {
     // const recipientIds = [
     //   ...new Set(memberIds.filter((uid) => uid !== decodedToken.uid)),
     // ];
-    const recipientIds = [
-      ...new Set(memberIds.filter((uid) => uid !== null)),
-    ];
+    const recipientIds = [...new Set(memberIds.filter((uid) => uid !== null))];
 
     if (recipientIds.length === 0) {
       return res.status(200).json({
@@ -332,6 +330,165 @@ app.post("/send-history-notification", async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to send history notification",
+      error: error.message,
+      code: error.code ?? null,
+    });
+  }
+});
+
+function getWibDateInfo(date = new Date()) {
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Jakarta",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+
+  const parts = formatter.formatToParts(date);
+  const year = Number(parts.find((p) => p.type === "year")?.value);
+  const month = Number(parts.find((p) => p.type === "month")?.value); // 1 - 12
+  const day = Number(parts.find((p) => p.type === "day")?.value); // 1 - 31
+
+  const lastDayOfMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const monthKey = `${year}-${String(month).padStart(2, "0")}`;
+
+  return { year, month, day, lastDayOfMonth, monthKey };
+}
+
+app.post("/process-reminders", async (req, res) => {
+  try {
+    const cronSecret = req.headers["x-cron-secret"];
+    if (!process.env.CRON_SECRET || cronSecret !== process.env.CRON_SECRET) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized",
+      });
+    }
+
+    const { day: todayDay, lastDayOfMonth, monthKey } = getWibDateInfo();
+
+    const snapshot = await db
+      .collection("reminders")
+      .where("active", "==", true)
+      .get();
+
+    const invalidTokenCodes = [
+      "messaging/registration-token-not-registered",
+      "messaging/invalid-registration-token",
+    ];
+
+    const processedIds: string[] = [];
+
+    for (const doc of snapshot.docs) {
+      const reminder = doc.data();
+      const rawDay = Number(reminder.dayOfMonth);
+
+      if (!rawDay || rawDay < 1 || rawDay > 31) {
+        continue;
+      }
+
+      const effectiveDay = Math.min(rawDay, lastDayOfMonth);
+      const isDueToday = effectiveDay === todayDay;
+      const alreadyTriggeredThisMonth =
+        reminder.lastTriggeredMonth === monthKey;
+
+      if (!isDueToday || alreadyTriggeredThisMonth) {
+        continue;
+      }
+
+      const tokens: { uid: string; token: string }[] = [];
+
+      if (reminder.walletId) {
+        const walletDoc = await db
+          .collection("wallets")
+          .doc(String(reminder.walletId))
+          .get();
+
+        if (walletDoc.exists) {
+          const memberIds: string[] = walletDoc.data()?.memberIds ?? [];
+          const recipientIds = [
+            ...new Set(memberIds.filter((uid) => Boolean(uid))),
+          ];
+
+          if (recipientIds.length > 0) {
+            const userRefs = recipientIds.map((uid) =>
+              db.collection("users").doc(uid),
+            );
+            const userDocs = await db.getAll(...userRefs);
+
+            for (const userDoc of userDocs) {
+              const fcmToken = userDoc.data()?.fcmToken;
+              if (userDoc.exists && fcmToken) {
+                tokens.push({
+                  uid: userDoc.id,
+                  token: String(fcmToken),
+                });
+              }
+            }
+          }
+        }
+      }
+
+      if (tokens.length > 0) {
+        const formattedAmount = Number(reminder.amount || 0).toLocaleString(
+          "id-ID",
+        );
+        const noteText = reminder.note ? ` (${reminder.note})` : "";
+
+        const response = await messaging.sendEach(
+          tokens.map((item) => ({
+            token: item.token,
+            notification: {
+              title: `Pengingat: ${reminder.name ?? "Tagihan"}`,
+              body: `Rp ${formattedAmount} • ${reminder.categoryName ?? "Pengingat"}${noteText}`,
+            },
+            data: {
+              type: "reminder",
+              reminderId: doc.id,
+              walletId: String(reminder.walletId ?? ""),
+              categoryId: String(reminder.categoryId ?? ""),
+              amount: String(reminder.amount ?? 0),
+              screen: "reminder-detail",
+            },
+          })),
+        );
+
+        await Promise.all(
+          response.responses.map(async (result, idx) => {
+            if (
+              !result.success &&
+              invalidTokenCodes.includes(result.error?.code ?? "")
+            ) {
+              await db.collection("users").doc(tokens[idx].uid).update({
+                fcmToken: admin.firestore.FieldValue.delete(),
+              });
+            }
+          }),
+        );
+      }
+
+      await doc.ref.update({
+        lastTriggeredMonth: monthKey,
+        lastTriggeredAt: new Date(),
+      });
+
+      processedIds.push(doc.id);
+    }
+
+    return res.status(200).json({
+      success: true,
+      monthKey,
+      todayDay,
+      lastDayOfMonth,
+      processedCount: processedIds.length,
+      processedIds,
+    });
+  } catch (error: any) {
+    console.error("Process reminders error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to process reminders",
       error: error.message,
       code: error.code ?? null,
     });
