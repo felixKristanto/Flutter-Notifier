@@ -336,28 +336,239 @@ app.post("/send-history-notification", async (req, res) => {
   }
 });
 
-function getWibDateInfo(date = new Date()) {
-  const formatter = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Jakarta",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  });
+import admin from "firebase-admin";
+import type { Request, Response } from "express";
 
-  const parts = formatter.formatToParts(date);
-  const year = Number(parts.find((p) => p.type === "year")?.value);
-  const month = Number(parts.find((p) => p.type === "month")?.value); // 1 - 12
-  const day = Number(parts.find((p) => p.type === "day")?.value); // 1 - 31
+const db = admin.firestore();
+const messaging = admin.messaging();
+const FieldValue = admin.firestore.FieldValue;
 
-  const lastDayOfMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
-  const monthKey = `${year}-${String(month).padStart(2, "0")}`;
+// Maksimal reminder yang diproses bersamaan.
+const REMINDER_CONCURRENCY = 5;
 
-  return { year, month, day, lastDayOfMonth, monthKey };
+// Maksimal token dalam satu pengiriman FCM.
+const FCM_BATCH_SIZE = 500;
+
+// Claim dianggap kedaluwarsa setelah 15 menit.
+const CLAIM_TIMEOUT_MS = 15 * 60 * 1000;
+
+const INVALID_TOKEN_CODES = new Set([
+  "messaging/registration-token-not-registered",
+  "messaging/invalid-registration-token",
+]);
+
+type TokenRecipient = {
+  uid: string;
+  token: string;
+};
+
+type ProcessResult = {
+  id: string;
+  status: "sent" | "partial" | "no_recipients" | "skipped" | "failed";
+  successCount?: number;
+  failureCount?: number;
+  error?: string;
+};
+
+// Helper untuk membatasi proses paralel.
+async function mapLimit<T, R>(
+  items: T[],
+  limit: number,
+  callback: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (true) {
+      const index = nextIndex++;
+
+      if (index >= items.length) return;
+
+      results[index] = await callback(items[index]);
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, () => worker()),
+  );
+
+  return results;
 }
 
-app.post("/process-reminders", async (req, res) => {
+// Mengambil dokumen secara batch maksimal 500.
+async function getDocumentsInChunks<T>(
+  items: T[],
+  getRef: (item: T) => FirebaseFirestore.DocumentReference,
+) {
+  const results: FirebaseFirestore.DocumentSnapshot[] = [];
+
+  for (let i = 0; i < items.length; i += 500) {
+    const chunk = items.slice(i, i + 500);
+    const refs = chunk.map(getRef);
+
+    const docs = await db.getAll(...refs);
+    results.push(...docs);
+  }
+
+  return results;
+}
+
+// Menghapus token invalid secara batch.
+async function deleteInvalidTokens(uids: string[]) {
+  const uniqueUids = [...new Set(uids)];
+
+  for (let i = 0; i < uniqueUids.length; i += 500) {
+    const batch = db.batch();
+
+    const chunk = uniqueUids.slice(i, i + 500);
+
+    for (const uid of chunk) {
+      batch.update(db.collection("users").doc(uid), {
+        fcmToken: FieldValue.delete(),
+      });
+    }
+
+    await batch.commit();
+  }
+}
+
+// Claim reminder agar tidak diproses oleh cron lain secara bersamaan.
+async function claimReminder(
+  ref: FirebaseFirestore.DocumentReference,
+  monthKey: string,
+): Promise<boolean> {
+  return db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(ref);
+
+    if (!snapshot.exists) return false;
+
+    const data = snapshot.data()!;
+
+    if (data.active !== true) return false;
+
+    if (data.lastTriggeredMonth === monthKey) {
+      return false;
+    }
+
+    const processingAt = data.processingAt;
+    const now = Date.now();
+
+    if (
+      processingAt &&
+      typeof processingAt.toMillis === "function" &&
+      now - processingAt.toMillis() < CLAIM_TIMEOUT_MS
+    ) {
+      return false;
+    }
+
+    transaction.update(ref, {
+      processingMonth: monthKey,
+      processingAt: admin.firestore.Timestamp.now(),
+    });
+
+    return true;
+  });
+}
+
+// Menyelesaikan proses reminder.
+async function completeReminder(
+  ref: FirebaseFirestore.DocumentReference,
+  monthKey: string,
+  status: string,
+  successCount = 0,
+  failureCount = 0,
+) {
+  await ref.update({
+    lastTriggeredMonth: monthKey,
+    lastTriggeredAt: FieldValue.serverTimestamp(),
+
+    processingMonth: FieldValue.delete(),
+    processingAt: FieldValue.delete(),
+
+    lastProcessingStatus: status,
+    lastSuccessCount: successCount,
+    lastFailureCount: failureCount,
+  });
+}
+
+// Melepaskan claim jika proses gagal total.
+async function releaseReminder(ref: FirebaseFirestore.DocumentReference) {
+  await ref.update({
+    processingMonth: FieldValue.delete(),
+    processingAt: FieldValue.delete(),
+  });
+}
+
+// Mengirim notifikasi ke seluruh penerima.
+async function sendReminderNotifications(
+  tokens: TokenRecipient[],
+  reminder: FirebaseFirestore.DocumentData,
+  reminderId: string,
+) {
+  let successCount = 0;
+  let failureCount = 0;
+
+  const invalidUids: string[] = [];
+
+  const formattedAmount = Number(reminder.amount || 0).toLocaleString("id-ID");
+
+  const noteText = reminder.note ? ` (${reminder.note})` : "";
+
+  for (let i = 0; i < tokens.length; i += FCM_BATCH_SIZE) {
+    const chunk = tokens.slice(i, i + FCM_BATCH_SIZE);
+
+    const response = await messaging.sendEach(
+      chunk.map((item) => ({
+        token: item.token,
+
+        notification: {
+          title: `Pengingat: ${reminder.name ?? "Tagihan"}`,
+          body: `Rp ${formattedAmount} • ${
+            reminder.categoryName ?? "Pengingat"
+          }${noteText}`,
+        },
+
+        data: {
+          type: "reminder",
+          reminderId,
+          walletId: String(reminder.walletId ?? ""),
+          categoryId: String(reminder.categoryId ?? ""),
+          amount: String(reminder.amount ?? 0),
+          screen: "reminder-detail",
+        },
+      })),
+    );
+
+    successCount += response.successCount;
+    failureCount += response.failureCount;
+
+    response.responses.forEach((result, index) => {
+      if (
+        !result.success &&
+        INVALID_TOKEN_CODES.has(result.error?.code ?? "")
+      ) {
+        invalidUids.push(chunk[index].uid);
+      }
+    });
+  }
+
+  if (invalidUids.length > 0) {
+    await deleteInvalidTokens(invalidUids);
+  }
+
+  return {
+    successCount,
+    failureCount,
+  };
+}
+
+// Endpoint utama.
+app.post("/process-reminders", async (req: Request, res: Response) => {
   try {
+    // 1. Validasi cron secret.
     const cronSecret = req.headers["x-cron-secret"];
+
     if (!process.env.CRON_SECRET || cronSecret !== process.env.CRON_SECRET) {
       return res.status(401).json({
         success: false,
@@ -365,123 +576,243 @@ app.post("/process-reminders", async (req, res) => {
       });
     }
 
+    // 2. Ambil tanggal WIB.
     const { day: todayDay, lastDayOfMonth, monthKey } = getWibDateInfo();
 
+    // 3. Ambil reminder aktif.
     const snapshot = await db
       .collection("reminders")
       .where("active", "==", true)
       .get();
 
-    const invalidTokenCodes = [
-      "messaging/registration-token-not-registered",
-      "messaging/invalid-registration-token",
-    ];
+    const reminders = snapshot.docs;
 
-    const processedIds: string[] = [];
+    const results: ProcessResult[] = [];
 
-    for (const doc of snapshot.docs) {
-      const reminder = doc.data();
-      const rawDay = Number(reminder.dayOfMonth);
+    // Cache wallet dan user agar tidak mengambil dokumen
+    // yang sama berkali-kali dalam satu eksekusi.
+    const walletCache = new Map<
+      string,
+      Promise<FirebaseFirestore.DocumentSnapshot>
+    >();
 
-      if (!rawDay || rawDay < 1 || rawDay > 31) {
-        continue;
+    const userCache = new Map<
+      string,
+      Promise<FirebaseFirestore.DocumentSnapshot>
+    >();
+
+    const getWallet = (walletId: string) => {
+      if (!walletCache.has(walletId)) {
+        walletCache.set(walletId, db.collection("wallets").doc(walletId).get());
       }
 
-      const effectiveDay = Math.min(rawDay, lastDayOfMonth);
-      const isDueToday = effectiveDay === todayDay;
-      const alreadyTriggeredThisMonth =
-        reminder.lastTriggeredMonth === monthKey;
+      return walletCache.get(walletId)!;
+    };
 
-      if (!isDueToday || alreadyTriggeredThisMonth) {
-        continue;
+    const getUser = (uid: string) => {
+      if (!userCache.has(uid)) {
+        userCache.set(uid, db.collection("users").doc(uid).get());
       }
 
-      const tokens: { uid: string; token: string }[] = [];
+      return userCache.get(uid)!;
+    };
 
-      if (reminder.walletId) {
-        const walletDoc = await db
-          .collection("wallets")
-          .doc(String(reminder.walletId))
-          .get();
+    // 4. Proses reminder dengan concurrency terbatas.
+    const processed = await mapLimit(
+      reminders,
+      REMINDER_CONCURRENCY,
+      async (doc): Promise<ProcessResult> => {
+        const reminder = doc.data();
+        const rawDay = Number(reminder.dayOfMonth);
 
-        if (walletDoc.exists) {
+        // Validasi tanggal.
+        if (!Number.isInteger(rawDay) || rawDay < 1 || rawDay > 31) {
+          return {
+            id: doc.id,
+            status: "skipped",
+          };
+        }
+
+        // Menyesuaikan tanggal akhir bulan.
+        const effectiveDay = Math.min(rawDay, lastDayOfMonth);
+
+        if (effectiveDay !== todayDay) {
+          return {
+            id: doc.id,
+            status: "skipped",
+          };
+        }
+
+        // 5. Claim reminder secara atomik.
+        const claimed = await claimReminder(doc.ref, monthKey);
+
+        if (!claimed) {
+          return {
+            id: doc.id,
+            status: "skipped",
+          };
+        }
+
+        try {
+          // 6. Ambil wallet.
+          if (!reminder.walletId) {
+            await completeReminder(doc.ref, monthKey, "no_recipients");
+
+            return {
+              id: doc.id,
+              status: "no_recipients",
+            };
+          }
+
+          const walletDoc = await getWallet(String(reminder.walletId));
+
+          if (!walletDoc.exists) {
+            await completeReminder(doc.ref, monthKey, "no_recipients");
+
+            return {
+              id: doc.id,
+              status: "no_recipients",
+            };
+          }
+
+          // 7. Ambil member wallet dan hilangkan duplikat.
           const memberIds: string[] = walletDoc.data()?.memberIds ?? [];
+
           const recipientIds = [
-            ...new Set(memberIds.filter((uid) => Boolean(uid))),
+            ...new Set(
+              memberIds.filter((uid) => typeof uid === "string" && uid.trim()),
+            ),
           ];
 
-          if (recipientIds.length > 0) {
-            const userRefs = recipientIds.map((uid) =>
-              db.collection("users").doc(uid),
-            );
-            const userDocs = await db.getAll(...userRefs);
+          if (recipientIds.length === 0) {
+            await completeReminder(doc.ref, monthKey, "no_recipients");
 
-            for (const userDoc of userDocs) {
-              const fcmToken = userDoc.data()?.fcmToken;
-              if (userDoc.exists && fcmToken) {
-                tokens.push({
-                  uid: userDoc.id,
-                  token: String(fcmToken),
-                });
-              }
-            }
+            return {
+              id: doc.id,
+              status: "no_recipients",
+            };
           }
-        }
-      }
 
-      if (tokens.length > 0) {
-        const formattedAmount = Number(reminder.amount || 0).toLocaleString(
-          "id-ID",
-        );
-        const noteText = reminder.note ? ` (${reminder.note})` : "";
+          // 8. Ambil data user menggunakan cache.
+          const userDocs = await Promise.all(
+            recipientIds.map((uid) => getUser(uid)),
+          );
 
-        const response = await messaging.sendEach(
-          tokens.map((item) => ({
-            token: item.token,
-            notification: {
-              title: `Pengingat: ${reminder.name ?? "Tagihan"}`,
-              body: `Rp ${formattedAmount} • ${reminder.categoryName ?? "Pengingat"}${noteText}`,
-            },
-            data: {
-              type: "reminder",
-              reminderId: doc.id,
-              walletId: String(reminder.walletId ?? ""),
-              categoryId: String(reminder.categoryId ?? ""),
-              amount: String(reminder.amount ?? 0),
-              screen: "reminder-detail",
-            },
-          })),
-        );
+          const tokens: TokenRecipient[] = [];
 
-        await Promise.all(
-          response.responses.map(async (result, idx) => {
-            if (
-              !result.success &&
-              invalidTokenCodes.includes(result.error?.code ?? "")
-            ) {
-              await db.collection("users").doc(tokens[idx].uid).update({
-                fcmToken: admin.firestore.FieldValue.delete(),
+          userDocs.forEach((userDoc, index) => {
+            const fcmToken = userDoc.data()?.fcmToken;
+
+            if (userDoc.exists && fcmToken) {
+              tokens.push({
+                uid: recipientIds[index],
+                token: String(fcmToken),
               });
             }
-          }),
-        );
-      }
+          });
 
-      await doc.ref.update({
-        lastTriggeredMonth: monthKey,
-        lastTriggeredAt: new Date(),
-      });
+          if (tokens.length === 0) {
+            await completeReminder(doc.ref, monthKey, "no_recipients");
 
-      processedIds.push(doc.id);
-    }
+            return {
+              id: doc.id,
+              status: "no_recipients",
+            };
+          }
+
+          // 9. Kirim notifikasi.
+          const delivery = await sendReminderNotifications(
+            tokens,
+            reminder,
+            doc.id,
+          );
+
+          // 10. Jika semua gagal, lepaskan claim
+          // agar cron berikutnya dapat mencoba kembali.
+          if (delivery.successCount === 0) {
+            await releaseReminder(doc.ref);
+
+            return {
+              id: doc.id,
+              status: "failed",
+              successCount: 0,
+              failureCount: delivery.failureCount,
+            };
+          }
+
+          // 11. Jika minimal satu berhasil,
+          // tandai selesai untuk mencegah duplikasi.
+          const status = delivery.failureCount > 0 ? "partial" : "sent";
+
+          await completeReminder(
+            doc.ref,
+            monthKey,
+            status,
+            delivery.successCount,
+            delivery.failureCount,
+          );
+
+          return {
+            id: doc.id,
+            status,
+            successCount: delivery.successCount,
+            failureCount: delivery.failureCount,
+          };
+        } catch (error: any) {
+          // Jika terjadi error, lepaskan claim.
+          try {
+            await releaseReminder(doc.ref);
+          } catch (releaseError) {
+            console.error("Failed to release reminder:", doc.id, releaseError);
+          }
+
+          console.error("Reminder processing error:", doc.id, error);
+
+          return {
+            id: doc.id,
+            status: "failed",
+            error: error.message ?? "Unknown error",
+          };
+        }
+      },
+    );
+
+    results.push(...processed);
+
+    // 12. Hitung ringkasan.
+    const count = (status: ProcessResult["status"]) =>
+      results.filter((item) => item.status === status).length;
+
+    const totalSuccess = results.reduce(
+      (sum, item) => sum + (item.successCount ?? 0),
+      0,
+    );
+
+    const totalFailure = results.reduce(
+      (sum, item) => sum + (item.failureCount ?? 0),
+      0,
+    );
 
     return res.status(200).json({
       success: true,
+
       monthKey,
       todayDay,
       lastDayOfMonth,
-      processedCount: processedIds.length,
-      processedIds,
+
+      summary: {
+        totalReminders: reminders.length,
+        sent: count("sent"),
+        partial: count("partial"),
+        noRecipients: count("no_recipients"),
+        skipped: count("skipped"),
+        failed: count("failed"),
+
+        notificationSuccess: totalSuccess,
+        notificationFailure: totalFailure,
+      },
+
+      results,
     });
   } catch (error: any) {
     console.error("Process reminders error:", error);
