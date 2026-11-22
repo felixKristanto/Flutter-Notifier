@@ -849,6 +849,32 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
   }
 });
 
+app.post("/ping-delay", async (req: Request, res: Response) => {
+  try {
+    // Opsional: tetap validasi cron secret agar tidak sembarang orang bisa menembak
+    const cronSecret = req.headers["x-cron-secret"];
+    if (process.env.CRON_SECRET && cronSecret !== process.env.CRON_SECRET) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized",
+      });
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+
+    return res.status(200).json({
+      success: true,
+      message: "Waited 2 seconds, no action performed",
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error: any) {
+    return res.status(500).json({
+      success: false,
+      message: error.message ?? "Ping failed",
+    });
+  }
+});
+
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
