@@ -73,12 +73,12 @@ app.post("/send-invitation-notification", async (req, res) => {
       return true;
     });
 
-    // if (!claimed) {
-    //   return res.status(200).json({
-    //     success: true,
-    //     message: "Notification already processed or processing",
-    //   });
-    // }
+    if (!claimed) {
+      return res.status(200).json({
+        success: true,
+        message: "Notification already processed or processing",
+      });
+    }
 
     const users = await db
       .collection("users")
@@ -743,6 +743,13 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
             };
           }
 
+          // 9. Simpan notifikasi in-app ke Firestore.
+          await Promise.all(
+            tokens.map((recipient) =>
+              addNotif(recipient.uid, "reminder", doc.id, monthKey),
+            ),
+          );
+
           // 9. Kirim notifikasi.
           const delivery = await sendReminderNotifications(
             tokens,
@@ -874,6 +881,37 @@ app.post("/ping-delay", async (req: Request, res: Response) => {
     });
   }
 });
+
+const addNotif = async (
+  uid: string,
+  type: string,
+  iDDetail: string,
+  monthKey: string,
+): Promise<void> => {
+  const notifRef = db.collection("users").doc(uid).collection("notifications");
+
+  const existingNotif = await notifRef
+    .where("type", "==", type)
+    .where("iDDetail", "==", iDDetail)
+    .where("monthKey", "==", monthKey)
+    .limit(1)
+    .get();
+
+  if (!existingNotif.empty) {
+    await existingNotif.docs[0].ref.update({
+      isRead: "unread",
+      createdAt: FieldValue.serverTimestamp(),
+    });
+  } else {
+    await notifRef.add({
+      type,
+      iDDetail,
+      monthKey,
+      isRead: "unread",
+      createdAt: FieldValue.serverTimestamp(),
+    });
+  }
+};
 
 const PORT = process.env.PORT || 3000;
 
