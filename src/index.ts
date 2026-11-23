@@ -888,7 +888,7 @@ const addNotif = async (
   iDDetail: string,
   monthKey: string,
 ): Promise<void> => {
-  const notifRef = db.collection("users").doc(uid).collection("notifications");
+  const notifRef = db.collection("users").doc(uid).collection("notification");
 
   const existingNotif = await notifRef
     .where("type", "==", type)
