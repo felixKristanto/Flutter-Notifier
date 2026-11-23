@@ -499,7 +499,7 @@ async function releaseReminder(ref: FirebaseFirestore.DocumentReference) {
 async function sendReminderNotifications(
   tokens: TokenRecipient[],
   reminder: FirebaseFirestore.DocumentData,
-  reminderId: string,
+  archiveId: string,
 ) {
   let successCount = 0;
   let failureCount = 0;
@@ -526,7 +526,7 @@ async function sendReminderNotifications(
 
         data: {
           type: "reminder",
-          reminderId,
+          archiveId,
           walletId: String(reminder.walletId ?? ""),
           categoryId: String(reminder.categoryId ?? ""),
           amount: String(reminder.amount ?? 0),
@@ -584,6 +584,47 @@ function getWibDateInfo() {
     lastDayOfMonth,
     monthKey,
   };
+}
+
+async function createReminderArchive(
+  reminderId: string,
+  monthKey: string,
+  reminder: FirebaseFirestore.DocumentData,
+  wallet: FirebaseFirestore.DocumentData,
+) {
+  const archiveId = `${reminderId}_${monthKey}`;
+
+  const archiveRef = db
+    .collection("reminder_notification_archive")
+    .doc(archiveId);
+
+  const newArchiveData = {
+    reminderId,
+    monthKey,
+    name: reminder.name ?? "Tagihan",
+    amount: Number(reminder.amount ?? 0),
+    note: reminder.note ?? "",
+    dayOfMonth: reminder.dayOfMonth ?? null,
+    walletId: String(reminder.walletId ?? ""),
+    walletName: wallet.name ?? "",
+    categoryId: String(reminder.categoryId ?? ""),
+    categoryName: reminder.categoryName ?? "Pengingat",
+    sentAt: FieldValue.serverTimestamp(),
+  };
+
+  const archiveData = await db.runTransaction(async (transaction) => {
+    const existing = await transaction.get(archiveRef);
+
+    if (existing.exists) {
+      return existing.data()!;
+    }
+
+    transaction.create(archiveRef, newArchiveData);
+
+    return newArchiveData;
+  });
+
+  return { archiveId, archiveData };
 }
 
 // Endpoint utama.
@@ -744,17 +785,23 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
           }
 
           // 9. Simpan notifikasi in-app ke Firestore.
+          const { archiveId, archiveData } = await createReminderArchive(
+            doc.id,
+            monthKey,
+            reminder,
+            wallet,
+          );
+
           await Promise.all(
             tokens.map((recipient) =>
-              addNotif(recipient.uid, "reminder", doc.id, monthKey),
+              addNotif(recipient.uid, "reminder", doc.id, monthKey, archiveId),
             ),
           );
 
-          // 9. Kirim notifikasi.
           const delivery = await sendReminderNotifications(
             tokens,
-            reminder,
-            doc.id,
+            archiveData,
+            archiveId,
           );
 
           // 10. Jika semua gagal, lepaskan claim
@@ -887,13 +934,13 @@ const addNotif = async (
   type: string,
   iDDetail: string,
   monthKey: string,
+  archiveId: string,
 ): Promise<void> => {
   const notifRef = db.collection("users").doc(uid).collection("notification");
 
   const existingNotif = await notifRef
     .where("type", "==", type)
-    .where("iDDetail", "==", iDDetail)
-    .where("monthKey", "==", monthKey)
+    .where("archiveId", "==", archiveId)
     .limit(1)
     .get();
 
@@ -906,6 +953,7 @@ const addNotif = async (
     await notifRef.add({
       type,
       iDDetail,
+      archiveId,
       monthKey,
       isRead: "unread",
       createdAt: FieldValue.serverTimestamp(),
