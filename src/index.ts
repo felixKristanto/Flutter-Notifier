@@ -739,6 +739,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
             };
           }
 
+          const wallet = walletDoc.data()!;
           // 7. Ambil member wallet dan hilangkan duplikat.
           const memberIds: string[] = walletDoc.data()?.memberIds ?? [];
 
