@@ -182,7 +182,7 @@ app.post("/send-invitation-notification", async (req, res) => {
 
 app.post("/send-history-notification", async (req, res) => {
   try {
-    // 1. Validasi autentikasi
+    
     const authorization = req.headers.authorization;
 
     if (!authorization?.startsWith("Bearer ")) {
@@ -195,7 +195,7 @@ app.post("/send-history-notification", async (req, res) => {
     const idToken = authorization.split("Bearer ")[1];
     const decodedToken = await auth.verifyIdToken(idToken);
 
-    // 2. Ambil request
+    
     const { transactionId, walletId } = req.body;
 
     if (!transactionId || !walletId) {
@@ -205,7 +205,7 @@ app.post("/send-history-notification", async (req, res) => {
       });
     }
 
-    // 3. Ambil transaksi
+    
     const transactionDoc = await db
       .collection("TRANSAKSI")
       .doc(transactionId)
@@ -220,15 +220,6 @@ app.post("/send-history-notification", async (req, res) => {
 
     const transaction = transactionDoc.data()!;
 
-    // 4. Validasi pembuat transaksi
-    if (transaction.USER_ID !== decodedToken.uid) {
-      return res.status(403).json({
-        success: false,
-        message: "Forbidden",
-      });
-    }
-
-    // Pastikan transaksi benar-benar milik wallet tersebut
     if (String(transaction.WALLET_ID) !== String(walletId)) {
       return res.status(400).json({
         success: false,
@@ -236,7 +227,7 @@ app.post("/send-history-notification", async (req, res) => {
       });
     }
 
-    // 5. Ambil wallet
+    
     const walletDoc = await db.collection("wallets").doc(walletId).get();
 
     if (!walletDoc.exists) {
@@ -248,10 +239,10 @@ app.post("/send-history-notification", async (req, res) => {
 
     const wallet = walletDoc.data()!;
 
-    // 6. Ambil members (map uid -> role)
+    
     const members: Record<string, string> = wallet.members ?? {};
 
-    // 7. Kirim hanya ke owner, dan hanya jika pembuat transaksi adalah editor
+    
     const creatorRole = members[decodedToken.uid];
 
     if (creatorRole !== "editor") {
@@ -261,6 +252,7 @@ app.post("/send-history-notification", async (req, res) => {
       });
     }
 
+    
     const recipientIds = Object.entries(members)
       .filter(([, role]) => role === "owner")
       .map(([uid]) => uid);
@@ -271,7 +263,9 @@ app.post("/send-history-notification", async (req, res) => {
         message: "No owner found",
       });
     }
-    await Promise.allSettled(
+
+    
+    const saved = await Promise.allSettled(
       recipientIds.map((uid) =>
         addNotifTransaction({
           uid,
@@ -280,67 +274,84 @@ app.post("/send-history-notification", async (req, res) => {
         }),
       ),
     );
-    // 8. Ambil user berdasarkan UID
-    const userRefs = recipientIds.map((uid) => db.collection("users").doc(uid));
 
-    const userDocs = await db.getAll(...userRefs);
-
-    const tokens = userDocs
-      .filter((doc) => doc.exists)
-      .map((doc) => ({
-        uid: doc.id,
-        token: doc.data()?.fcmToken,
-      }))
-      .filter((user) => Boolean(user.token));
-
-    if (tokens.length === 0) {
-      return res.status(200).json({
-        success: true,
-        message: "No valid FCM tokens found",
-      });
-    }
-
-    // 9. Kirim notifikasi ke semua anggota
-    const response = await messaging.sendEach(
-      tokens.map((user) => ({
-        token: user.token!,
-        notification: {
-          title: "Transaksi Baru",
-          body: `Ada transaksi baru di dompet ${wallet.name}`,
-        },
-        data: {
-          type: "history",
-          walletId: String(walletId),
-          transactionId: String(transactionId),
-          screen: "history-transaksi",
-        },
-      })),
-    );
-
-    // 10. Hapus token yang sudah tidak valid
-    const invalidTokenCodes = [
-      "messaging/registration-token-not-registered",
-      "messaging/invalid-registration-token",
-    ];
-
-    const cleanup = response.responses.map(async (result, index) => {
-      if (
-        !result.success &&
-        invalidTokenCodes.includes(result.error?.code ?? "")
-      ) {
-        await db.collection("users").doc(tokens[index].uid).update({
-          fcmToken: admin.firestore.FieldValue.delete(),
-        });
+    saved.forEach((r, i) => {
+      if (r.status === "rejected") {
+        console.error("Gagal simpan notif:", recipientIds[i], r.reason);
       }
     });
 
-    await Promise.all(cleanup);
+    const savedCount = saved.filter((r) => r.status === "fulfilled").length;
+
+    
+    let successCount = 0;
+    let failureCount = 0;
+    let pushMessage = "Push notification processed";
+
+    try {
+      const userDocs = await db.getAll(
+        ...recipientIds.map((uid) => db.collection("users").doc(uid)),
+      );
+
+      const tokens = userDocs
+        .filter((doc) => doc.exists)
+        .map((doc) => ({
+          uid: doc.id,
+          token: doc.data()?.fcmToken,
+        }))
+        .filter((user) => Boolean(user.token));
+
+      if (tokens.length === 0) {
+        pushMessage = "No valid FCM tokens found";
+      } else {
+        const response = await messaging.sendEach(
+          tokens.map((user) => ({
+            token: user.token!,
+            notification: {
+              title: "Transaksi Baru",
+              body: `Ada transaksi baru di dompet ${wallet.name}`,
+            },
+            data: {
+              type: "history",
+              walletId: String(walletId),
+              transactionId: String(transactionId),
+              screen: "history-transaksi",
+            },
+          })),
+        );
+
+        successCount = response.successCount;
+        failureCount = response.failureCount;
+
+        const invalidTokenCodes = [
+          "messaging/registration-token-not-registered",
+          "messaging/invalid-registration-token",
+        ];
+
+        await Promise.all(
+          response.responses.map(async (result, index) => {
+            if (
+              !result.success &&
+              invalidTokenCodes.includes(result.error?.code ?? "")
+            ) {
+              await db.collection("users").doc(tokens[index].uid).update({
+                fcmToken: admin.firestore.FieldValue.delete(),
+              });
+            }
+          }),
+        );
+      }
+    } catch (pushError: any) {
+      console.error("Push gagal, notif in-app tetap tersimpan:", pushError);
+      pushMessage = "Push failed";
+    }
 
     return res.status(200).json({
       success: true,
-      message: "History notifications processed",
-      successCount: response.successCount,
-      failureCount: response.failureCount,
+      savedCount,
+      pushMessage,
+      successCount,
+      failureCount,
     });
   } catch (error: any) {
     console.error("History notification error:", error);
@@ -354,13 +365,13 @@ app.post("/send-history-notification", async (req, res) => {
   }
 });
 
-// Maksimal reminder yang diproses bersamaan.
+
 const REMINDER_CONCURRENCY = 5;
 
-// Maksimal token dalam satu pengiriman FCM.
+
 const FCM_BATCH_SIZE = 500;
 
-// Claim dianggap kedaluwarsa setelah 15 menit.
+
 const CLAIM_TIMEOUT_MS = 15 * 60 * 1000;
 
 const INVALID_TOKEN_CODES = new Set([
@@ -381,7 +392,7 @@ type ProcessResult = {
   error?: string;
 };
 
-// Helper untuk membatasi proses paralel.
+
 async function mapLimit<T, R>(
   items: T[],
   limit: number,
@@ -407,7 +418,7 @@ async function mapLimit<T, R>(
   return results;
 }
 
-// Mengambil dokumen secara batch maksimal 500.
+
 async function getDocumentsInChunks<T>(
   items: T[],
   getRef: (item: T) => FirebaseFirestore.DocumentReference,
@@ -425,7 +436,7 @@ async function getDocumentsInChunks<T>(
   return results;
 }
 
-// Menghapus token invalid secara batch.
+
 async function deleteInvalidTokens(uids: string[]) {
   const uniqueUids = [...new Set(uids)];
 
@@ -444,7 +455,7 @@ async function deleteInvalidTokens(uids: string[]) {
   }
 }
 
-// Claim reminder agar tidak diproses oleh cron lain secara bersamaan.
+
 async function claimReminder(
   ref: FirebaseFirestore.DocumentReference,
   monthKey: string,
@@ -482,7 +493,7 @@ async function claimReminder(
   });
 }
 
-// Menyelesaikan proses reminder.
+
 async function completeReminder(
   ref: FirebaseFirestore.DocumentReference,
   monthKey: string,
@@ -503,7 +514,7 @@ async function completeReminder(
   });
 }
 
-// Melepaskan claim jika proses gagal total.
+
 async function releaseReminder(ref: FirebaseFirestore.DocumentReference) {
   await ref.update({
     processingMonth: FieldValue.delete(),
@@ -511,7 +522,7 @@ async function releaseReminder(ref: FirebaseFirestore.DocumentReference) {
   });
 }
 
-// Mengirim notifikasi ke seluruh penerima.
+
 async function sendReminderNotifications(
   tokens: TokenRecipient[],
   reminder: FirebaseFirestore.DocumentData,
@@ -644,10 +655,10 @@ async function createReminderArchive(
   return { archiveId, archiveData };
 }
 
-// Endpoint utama.
+
 app.post("/process-reminders", async (req: Request, res: Response) => {
   try {
-    // 1. Validasi cron secret.
+    
     const cronSecret = req.headers["x-cron-secret"];
 
     if (!process.env.CRON_SECRET || cronSecret !== process.env.CRON_SECRET) {
@@ -657,10 +668,10 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
       });
     }
 
-    // 2. Ambil tanggal WIB.
+    
     const { day: todayDay, lastDayOfMonth, monthKey } = getWibDateInfo();
 
-    // 3. Ambil reminder aktif.
+    
     const snapshot = await db
       .collectionGroup("reminders")
       .where("active", "==", true)
@@ -670,8 +681,8 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
 
     const results: ProcessResult[] = [];
 
-    // Cache wallet dan user agar tidak mengambil dokumen
-    // yang sama berkali-kali dalam satu eksekusi.
+    
+    
     const walletCache = new Map<
       string,
       Promise<FirebaseFirestore.DocumentSnapshot>
@@ -698,7 +709,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
       return userCache.get(uid)!;
     };
 
-    // 4. Proses reminder dengan concurrency terbatas.
+    
     const processed = await mapLimit(
       reminders,
       REMINDER_CONCURRENCY,
@@ -706,7 +717,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
         const reminder = doc.data();
         const rawDay = Number(reminder.dayOfMonth);
 
-        // Validasi tanggal.
+        
         if (!Number.isInteger(rawDay) || rawDay < 1 || rawDay > 31) {
           return {
             id: doc.id,
@@ -714,7 +725,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
           };
         }
 
-        // Menyesuaikan tanggal akhir bulan.
+        
         const effectiveDay = Math.min(rawDay, lastDayOfMonth);
 
         if (effectiveDay !== todayDay) {
@@ -724,7 +735,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
           };
         }
 
-        // 5. Claim reminder secara atomik.
+        
         const claimed = await claimReminder(doc.ref, monthKey);
 
         if (!claimed) {
@@ -735,7 +746,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
         }
 
         try {
-          // 6. Ambil wallet.
+          
           if (!reminder.walletId) {
             await completeReminder(doc.ref, monthKey, "no_recipients");
 
@@ -757,7 +768,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
           }
 
           const wallet = walletDoc.data()!;
-          // 7. Ambil member wallet dan hilangkan duplikat.
+          
           const memberIds: string[] = walletDoc.data()?.memberIds ?? [];
 
           const recipientIds = [
@@ -775,7 +786,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
             };
           }
 
-          // 8. Ambil data user menggunakan cache.
+          
           const userDocs = await Promise.all(
             recipientIds.map((uid) => getUser(uid)),
           );
@@ -802,7 +813,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
             };
           }
 
-          // 9. Simpan notifikasi in-app ke Firestore.
+          
           const { archiveId, archiveData } = await createReminderArchive(
             doc.id,
             monthKey,
@@ -822,8 +833,8 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
             archiveId,
           );
 
-          // 10. Jika semua gagal, lepaskan claim
-          // agar cron berikutnya dapat mencoba kembali.
+          
+          
           if (delivery.successCount === 0) {
             await releaseReminder(doc.ref);
 
@@ -835,8 +846,8 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
             };
           }
 
-          // 11. Jika minimal satu berhasil,
-          // tandai selesai untuk mencegah duplikasi.
+          
+          
           const status = delivery.failureCount > 0 ? "partial" : "sent";
 
           await completeReminder(
@@ -854,7 +865,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
             failureCount: delivery.failureCount,
           };
         } catch (error: any) {
-          // Jika terjadi error, lepaskan claim.
+          
           try {
             await releaseReminder(doc.ref);
           } catch (releaseError) {
@@ -874,7 +885,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
 
     results.push(...processed);
 
-    // 12. Hitung ringkasan.
+    
     const count = (status: ProcessResult["status"]) =>
       results.filter((item) => item.status === status).length;
 
@@ -923,7 +934,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
 
 app.post("/ping-delay", async (req: Request, res: Response) => {
   try {
-    // Opsional: tetap validasi cron secret agar tidak sembarang orang bisa menembak
+    
     const cronSecret = req.headers["x-cron-secret"];
     if (process.env.CRON_SECRET && cronSecret !== process.env.CRON_SECRET) {
       return res.status(401).json({
