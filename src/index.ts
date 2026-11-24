@@ -608,8 +608,9 @@ async function createReminderArchive(
     walletId: String(reminder.walletId ?? ""),
     walletName: wallet.name ?? "",
     categoryId: String(reminder.categoryId ?? ""),
-    categoryName: reminder.categoryName ?? "Pengingat",
+    categoryName: reminder.categoryName ?? "",
     sentAt: FieldValue.serverTimestamp(),
+    status: false,
   };
 
   const archiveData = await db.runTransaction(async (transaction) => {
