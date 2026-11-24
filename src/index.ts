@@ -248,22 +248,29 @@ app.post("/send-history-notification", async (req, res) => {
 
     const wallet = walletDoc.data()!;
 
-    // 6. Ambil memberIds
-    const memberIds: string[] = wallet.memberIds ?? [];
+    // 6. Ambil members (map uid -> role)
+    const members: Record<string, string> = wallet.members ?? {};
 
-    // 7. Hilangkan pembuat transaksi
-    // const recipientIds = [
-    //   ...new Set(memberIds.filter((uid) => uid !== decodedToken.uid)),
-    // ];
-    const recipientIds = [...new Set(memberIds.filter((uid) => uid !== null))];
+    // 7. Kirim hanya ke owner, dan hanya jika pembuat transaksi adalah editor
+    const creatorRole = members[decodedToken.uid];
+
+    if (creatorRole !== "editor") {
+      return res.status(200).json({
+        success: true,
+        message: "Creator is not an editor, notification skipped",
+      });
+    }
+
+    const recipientIds = Object.entries(members)
+      .filter(([, role]) => role === "owner")
+      .map(([uid]) => uid);
 
     if (recipientIds.length === 0) {
       return res.status(200).json({
         success: true,
-        message: "No other wallet members",
+        message: "No owner found",
       });
     }
-
     // 8. Ambil user berdasarkan UID
     const userRefs = recipientIds.map((uid) => db.collection("users").doc(uid));
 
