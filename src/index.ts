@@ -602,7 +602,7 @@ async function createReminderArchive(
     reminderId,
     monthKey,
     name: reminder.name ?? "Tagihan",
-    amount: Number(reminder.amount ?? 0),
+    amount: Number(reminder.amount),
     note: reminder.note ?? "",
     dayOfMonth: reminder.dayOfMonth ?? null,
     walletId: String(reminder.walletId ?? ""),
