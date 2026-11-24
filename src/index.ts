@@ -221,7 +221,7 @@ app.post("/send-history-notification", async (req, res) => {
     const transaction = transactionDoc.data()!;
 
     // 4. Validasi pembuat transaksi
-    if (transaction.createdBy !== decodedToken.uid) {
+    if (transaction.USER_ID !== decodedToken.uid) {
       return res.status(403).json({
         success: false,
         message: "Forbidden",
