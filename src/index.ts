@@ -221,12 +221,12 @@ app.post("/send-history-notification", async (req, res) => {
     const transaction = transactionDoc.data()!;
 
     // 4. Validasi pembuat transaksi
-    // if (transaction.createdBy !== decodedToken.uid) {
-    //   return res.status(403).json({
-    //     success: false,
-    //     message: "Forbidden",
-    //   });
-    // }
+    if (transaction.createdBy !== decodedToken.uid) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden",
+      });
+    }
 
     // Pastikan transaksi benar-benar milik wallet tersebut
     if (String(transaction.WALLET_ID) !== String(walletId)) {
@@ -271,6 +271,15 @@ app.post("/send-history-notification", async (req, res) => {
         message: "No owner found",
       });
     }
+    await Promise.allSettled(
+      recipientIds.map((uid) =>
+        addNotifTransaction({
+          uid,
+          type: "history",
+          iDDetail: String(transactionId),
+        }),
+      ),
+    );
     // 8. Ambil user berdasarkan UID
     const userRefs = recipientIds.map((uid) => db.collection("users").doc(uid));
 
@@ -964,6 +973,38 @@ const addNotif = async (
       iDDetail,
       archiveId,
       monthKey,
+      isRead: "unread",
+      createdAt: FieldValue.serverTimestamp(),
+    });
+  }
+};
+
+const addNotifTransaction = async ({
+  uid,
+  type,
+  iDDetail,
+}: {
+  uid: string;
+  type: string;
+  iDDetail: string;
+}): Promise<void> => {
+  const notifRef = db.collection("users").doc(uid).collection("notification");
+
+  const existingNotif = await notifRef
+    .where("type", "==", type)
+    .where("iDDetail", "==", iDDetail)
+    .limit(1)
+    .get();
+
+  if (!existingNotif.empty) {
+    await existingNotif.docs[0].ref.update({
+      isRead: "unread",
+      createdAt: FieldValue.serverTimestamp(),
+    });
+  } else {
+    await notifRef.add({
+      type,
+      iDDetail,
       isRead: "unread",
       createdAt: FieldValue.serverTimestamp(),
     });
