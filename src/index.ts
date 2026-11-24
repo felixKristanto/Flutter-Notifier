@@ -529,7 +529,7 @@ async function sendReminderNotifications(
           archiveId,
           walletId: String(reminder.walletId ?? ""),
           categoryId: String(reminder.categoryId ?? ""),
-          amount: String(reminder.amount ?? 0),
+          amount: String(reminder.amount),
           screen: "reminder-detail",
         },
       })),
