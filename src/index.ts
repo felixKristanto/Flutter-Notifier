@@ -182,7 +182,6 @@ app.post("/send-invitation-notification", async (req, res) => {
 
 app.post("/send-history-notification", async (req, res) => {
   try {
-    
     const authorization = req.headers.authorization;
 
     if (!authorization?.startsWith("Bearer ")) {
@@ -195,7 +194,6 @@ app.post("/send-history-notification", async (req, res) => {
     const idToken = authorization.split("Bearer ")[1];
     const decodedToken = await auth.verifyIdToken(idToken);
 
-    
     const { transactionId, walletId } = req.body;
 
     if (!transactionId || !walletId) {
@@ -205,7 +203,6 @@ app.post("/send-history-notification", async (req, res) => {
       });
     }
 
-    
     const transactionDoc = await db
       .collection("TRANSAKSI")
       .doc(transactionId)
@@ -227,7 +224,6 @@ app.post("/send-history-notification", async (req, res) => {
       });
     }
 
-    
     const walletDoc = await db.collection("wallets").doc(walletId).get();
 
     if (!walletDoc.exists) {
@@ -239,10 +235,8 @@ app.post("/send-history-notification", async (req, res) => {
 
     const wallet = walletDoc.data()!;
 
-    
     const members: Record<string, string> = wallet.members ?? {};
 
-    
     const creatorRole = members[decodedToken.uid];
 
     if (creatorRole !== "editor") {
@@ -252,7 +246,6 @@ app.post("/send-history-notification", async (req, res) => {
       });
     }
 
-    
     const recipientIds = Object.entries(members)
       .filter(([, role]) => role === "owner")
       .map(([uid]) => uid);
@@ -264,7 +257,6 @@ app.post("/send-history-notification", async (req, res) => {
       });
     }
 
-    
     const saved = await Promise.allSettled(
       recipientIds.map((uid) =>
         addNotifTransaction({
@@ -283,7 +275,6 @@ app.post("/send-history-notification", async (req, res) => {
 
     const savedCount = saved.filter((r) => r.status === "fulfilled").length;
 
-    
     let successCount = 0;
     let failureCount = 0;
     let pushMessage = "Push notification processed";
@@ -365,12 +356,9 @@ app.post("/send-history-notification", async (req, res) => {
   }
 });
 
-
 const REMINDER_CONCURRENCY = 5;
 
-
 const FCM_BATCH_SIZE = 500;
-
 
 const CLAIM_TIMEOUT_MS = 15 * 60 * 1000;
 
@@ -391,7 +379,6 @@ type ProcessResult = {
   failureCount?: number;
   error?: string;
 };
-
 
 async function mapLimit<T, R>(
   items: T[],
@@ -418,7 +405,6 @@ async function mapLimit<T, R>(
   return results;
 }
 
-
 async function getDocumentsInChunks<T>(
   items: T[],
   getRef: (item: T) => FirebaseFirestore.DocumentReference,
@@ -435,7 +421,6 @@ async function getDocumentsInChunks<T>(
 
   return results;
 }
-
 
 async function deleteInvalidTokens(uids: string[]) {
   const uniqueUids = [...new Set(uids)];
@@ -454,7 +439,6 @@ async function deleteInvalidTokens(uids: string[]) {
     await batch.commit();
   }
 }
-
 
 async function claimReminder(
   ref: FirebaseFirestore.DocumentReference,
@@ -493,7 +477,6 @@ async function claimReminder(
   });
 }
 
-
 async function completeReminder(
   ref: FirebaseFirestore.DocumentReference,
   monthKey: string,
@@ -514,14 +497,12 @@ async function completeReminder(
   });
 }
 
-
 async function releaseReminder(ref: FirebaseFirestore.DocumentReference) {
   await ref.update({
     processingMonth: FieldValue.delete(),
     processingAt: FieldValue.delete(),
   });
 }
-
 
 async function sendReminderNotifications(
   tokens: TokenRecipient[],
@@ -655,10 +636,8 @@ async function createReminderArchive(
   return { archiveId, archiveData };
 }
 
-
 app.post("/process-reminders", async (req: Request, res: Response) => {
   try {
-    
     const cronSecret = req.headers["x-cron-secret"];
 
     if (!process.env.CRON_SECRET || cronSecret !== process.env.CRON_SECRET) {
@@ -668,10 +647,8 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
       });
     }
 
-    
     const { day: todayDay, lastDayOfMonth, monthKey } = getWibDateInfo();
 
-    
     const snapshot = await db
       .collectionGroup("reminders")
       .where("active", "==", true)
@@ -681,8 +658,6 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
 
     const results: ProcessResult[] = [];
 
-    
-    
     const walletCache = new Map<
       string,
       Promise<FirebaseFirestore.DocumentSnapshot>
@@ -709,7 +684,6 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
       return userCache.get(uid)!;
     };
 
-    
     const processed = await mapLimit(
       reminders,
       REMINDER_CONCURRENCY,
@@ -717,7 +691,6 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
         const reminder = doc.data();
         const rawDay = Number(reminder.dayOfMonth);
 
-        
         if (!Number.isInteger(rawDay) || rawDay < 1 || rawDay > 31) {
           return {
             id: doc.id,
@@ -725,7 +698,6 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
           };
         }
 
-        
         const effectiveDay = Math.min(rawDay, lastDayOfMonth);
 
         if (effectiveDay !== todayDay) {
@@ -735,7 +707,6 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
           };
         }
 
-        
         const claimed = await claimReminder(doc.ref, monthKey);
 
         if (!claimed) {
@@ -746,7 +717,6 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
         }
 
         try {
-          
           if (!reminder.walletId) {
             await completeReminder(doc.ref, monthKey, "no_recipients");
 
@@ -768,7 +738,7 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
           }
 
           const wallet = walletDoc.data()!;
-          
+
           const memberIds: string[] = walletDoc.data()?.memberIds ?? [];
 
           const recipientIds = [
@@ -786,7 +756,6 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
             };
           }
 
-          
           const userDocs = await Promise.all(
             recipientIds.map((uid) => getUser(uid)),
           );
@@ -813,7 +782,6 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
             };
           }
 
-          
           const { archiveId, archiveData } = await createReminderArchive(
             doc.id,
             monthKey,
@@ -833,8 +801,6 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
             archiveId,
           );
 
-          
-          
           if (delivery.successCount === 0) {
             await releaseReminder(doc.ref);
 
@@ -846,8 +812,6 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
             };
           }
 
-          
-          
           const status = delivery.failureCount > 0 ? "partial" : "sent";
 
           await completeReminder(
@@ -865,7 +829,6 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
             failureCount: delivery.failureCount,
           };
         } catch (error: any) {
-          
           try {
             await releaseReminder(doc.ref);
           } catch (releaseError) {
@@ -885,7 +848,6 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
 
     results.push(...processed);
 
-    
     const count = (status: ProcessResult["status"]) =>
       results.filter((item) => item.status === status).length;
 
@@ -934,7 +896,6 @@ app.post("/process-reminders", async (req: Request, res: Response) => {
 
 app.post("/ping-delay", async (req: Request, res: Response) => {
   try {
-    
     const cronSecret = req.headers["x-cron-secret"];
     if (process.env.CRON_SECRET && cronSecret !== process.env.CRON_SECRET) {
       return res.status(401).json({
@@ -954,6 +915,69 @@ app.post("/ping-delay", async (req: Request, res: Response) => {
     return res.status(500).json({
       success: false,
       message: error.message ?? "Ping failed",
+    });
+  }
+});
+
+app.post("/cleanup-read-notifications", async (req: Request, res: Response) => {
+  try {
+    const cronSecret = req.headers["x-cron-secret"];
+
+    if (!process.env.CRON_SECRET || cronSecret !== process.env.CRON_SECRET) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized",
+      });
+    }
+
+    const now = Date.now();
+    const sixDaysAgo = new Date(now - 6 * 24 * 60 * 60 * 1000);
+
+    const cutoffTimestamp = admin.firestore.Timestamp.fromDate(sixDaysAgo);
+
+    let deletedCount = 0;
+    let batchCount = 0;
+
+    while (true) {
+      const snapshot = await db
+        .collectionGroup("notification")
+        .where("isRead", "==", "readed")
+        .where("readAt", "<", cutoffTimestamp)
+        .limit(500)
+        .get();
+
+      if (snapshot.empty) break;
+
+      const batch = db.batch();
+
+      snapshot.docs.forEach((doc) => {
+        batch.delete(doc.ref);
+      });
+
+      await batch.commit();
+
+      deletedCount += snapshot.size;
+      batchCount++;
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Old read notifications cleaned up successfully",
+      summary: {
+        deletedCount,
+        batchCount,
+        cutoffDate: sixDaysAgo.toISOString(),
+        executedAt: new Date().toISOString(),
+      },
+    });
+  } catch (error: any) {
+    console.error("Cleanup notifications error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to cleanup notifications",
+      error: error.message,
+      code: error.code ?? null,
     });
   }
 });
