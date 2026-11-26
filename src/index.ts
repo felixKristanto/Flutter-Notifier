@@ -930,45 +930,96 @@ app.post("/cleanup-read-notifications", async (req: Request, res: Response) => {
       });
     }
 
-    const now = Date.now();
-    const sixDaysAgo = new Date(now - 6 * 24 * 60 * 60 * 1000);
+    const now = new Date();
+    const sixDaysAgo = new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000);
 
     const cutoffTimestamp = admin.firestore.Timestamp.fromDate(sixDaysAgo);
 
-    let deletedCount = 0;
+    let deletedNotificationCount = 0;
+    let deletedInvitationCount = 0;
+    let deletedReminderArchiveCount = 0;
     let batchCount = 0;
+
+    const processedNotifications: {
+      notificationId: string;
+      type: string;
+      iDDetail: string | null;
+      archiveId: string | null;
+      relatedDocumentDeleted: string | null;
+    }[] = [];
 
     while (true) {
       const snapshot = await db
         .collectionGroup("notification")
         .where("isRead", "==", "readed")
         .where("readAt", "<", cutoffTimestamp)
-        .limit(500)
+        .limit(200)
         .get();
 
       if (snapshot.empty) break;
 
       const batch = db.batch();
 
-      snapshot.docs.forEach((doc) => {
+      for (const doc of snapshot.docs) {
+        const data = doc.data();
+
+        const type = String(data.type ?? "");
+        const iDDetail = data.iDDetail ? String(data.iDDetail) : null;
+        const archiveId = data.archiveId ? String(data.archiveId) : null;
+
+        let relatedDocumentDeleted: string | null = null;
+
+        if (type === "invitation" && iDDetail) {
+          const invitationRef = db.collection("invitations").doc(iDDetail);
+
+          batch.delete(invitationRef);
+
+          deletedInvitationCount++;
+          relatedDocumentDeleted = `invitations/${iDDetail}`;
+        }
+
+        else if (type === "reminder" && archiveId) {
+          const archiveRef = db
+            .collection("reminder_notification_archive")
+            .doc(archiveId);
+
+          batch.delete(archiveRef);
+
+          deletedReminderArchiveCount++;
+          relatedDocumentDeleted = `reminder_notification_archive/${archiveId}`;
+        }
+
         batch.delete(doc.ref);
-      });
+
+        processedNotifications.push({
+          notificationId: doc.id,
+          type,
+          iDDetail,
+          archiveId,
+          relatedDocumentDeleted,
+        });
+      }
 
       await batch.commit();
 
-      deletedCount += snapshot.size;
+      deletedNotificationCount += snapshot.size;
       batchCount++;
     }
 
     return res.status(200).json({
       success: true,
-      message: "Old read notifications cleaned up successfully",
+      message:
+        "Old notifications and related documents cleaned up successfully",
+
       summary: {
-        deletedCount,
+        deletedNotificationCount,
+        deletedInvitationCount,
+        deletedReminderArchiveCount,
         batchCount,
         cutoffDate: sixDaysAgo.toISOString(),
-        executedAt: new Date().toISOString(),
+        executedAt: now.toISOString(),
       },
+      processedNotifications,
     });
   } catch (error: any) {
     console.error("Cleanup notifications error:", error);
