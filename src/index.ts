@@ -203,10 +203,14 @@ app.post("/send-history-notification", async (req, res) => {
       });
     }
 
-    const transactionDoc = await db
+    let transactionDoc = await db
       .collection("TRANSAKSI")
       .doc(transactionId)
       .get();
+
+    if (!transactionDoc.exists) {
+      transactionDoc = await db.collection("TRANSFER").doc(transactionId).get();
+    }
 
     if (!transactionDoc.exists) {
       return res.status(404).json({
@@ -969,24 +973,58 @@ app.post("/cleanup-read-notifications", async (req: Request, res: Response) => {
 
         let relatedDocumentDeleted: string | null = null;
 
+        // =====================================
+        // INVITATION
+        // =====================================
         if (type === "invitation" && iDDetail) {
           const invitationRef = db.collection("invitations").doc(iDDetail);
 
           batch.delete(invitationRef);
 
           deletedInvitationCount++;
+
           relatedDocumentDeleted = `invitations/${iDDetail}`;
-        }
+        } else if (type === "reminder" && archiveId) {
+          const allReminderNotifications = await db
+            .collectionGroup("notification")
+            .where("archiveId", "==", archiveId)
+            .get();
 
-        else if (type === "reminder" && archiveId) {
-          const archiveRef = db
-            .collection("reminder_notification_archive")
-            .doc(archiveId);
+          const allUsersHaveRead = allReminderNotifications.docs.every(
+            (notificationDoc) => {
+              const notificationData = notificationDoc.data();
 
-          batch.delete(archiveRef);
+              return (
+                notificationData.isRead === "readed" &&
+                notificationData.readAt != null &&
+                notificationData.readAt.toMillis() < cutoffTimestamp.toMillis()
+              );
+            },
+          );
 
-          deletedReminderArchiveCount++;
-          relatedDocumentDeleted = `reminder_notification_archive/${archiveId}`;
+          if (allUsersHaveRead) {
+            const archiveRef = db
+              .collection("reminder_notification_archive")
+              .doc(archiveId);
+
+            batch.delete(archiveRef);
+
+            deletedReminderArchiveCount++;
+
+            relatedDocumentDeleted = `reminder_notification_archive/${archiveId}`;
+          }
+
+          batch.delete(doc.ref);
+
+          processedNotifications.push({
+            notificationId: doc.id,
+            type,
+            iDDetail,
+            archiveId,
+            relatedDocumentDeleted,
+          });
+
+          continue;
         }
 
         batch.delete(doc.ref);
