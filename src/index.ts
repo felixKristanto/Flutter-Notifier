@@ -208,8 +208,12 @@ app.post("/send-history-notification", async (req, res) => {
       .doc(transactionId)
       .get();
 
+    let isTransfer = false;
+
     if (!transactionDoc.exists) {
       transactionDoc = await db.collection("TRANSFER").doc(transactionId).get();
+
+      isTransfer = true;
     }
 
     if (!transactionDoc.exists) {
@@ -221,11 +225,26 @@ app.post("/send-history-notification", async (req, res) => {
 
     const transaction = transactionDoc.data()!;
 
-    if (String(transaction.WALLET_ID) !== String(walletId)) {
-      return res.status(400).json({
-        success: false,
-        message: "Wallet ID does not match transaction",
-      });
+    if (isTransfer) {
+      const walletSumber = String(transaction.WALLET_ID_SUMBER);
+      const walletTujuan = String(transaction.WALLET_ID_TUJUAN);
+
+      if (
+        walletSumber !== String(walletId) &&
+        walletTujuan !== String(walletId)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Wallet ID does not match transfer",
+        });
+      }
+    } else {
+      if (String(transaction.WALLET_ID) !== String(walletId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Wallet ID does not match transaction",
+        });
+      }
     }
 
     const walletDoc = await db.collection("wallets").doc(walletId).get();
